@@ -1,0 +1,147 @@
+import cv2
+import pytesseract
+import re
+import time
+import numpy as np
+
+# --- 1. Tesseractのパス設定（PCの環境に合わせて調整してください） ---
+# Windowsで、もし動かない場合は、下の行の # を消して、
+# インストールしたtesseract.exeのフルパスを指定してください。
+# pytesseract.pytesseract.tesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
+
+def parse_instruction(text):
+    """
+    読み取ったテキストから「なにをすべきか」を判定するコアロジック
+    """
+    # 余白や改行を除去
+    text = text.replace(" ", "").replace("\n", "")
+    
+    # 判定の初期値（何もしない状態）
+    left = "そのまま"
+    right = "そのまま"
+    
+    # --- パターン1: 数字の大小比較（例：「5 8 大きい方を挙げろ」など） ---
+    numbers = [int(n) for n in re.findall(r'\d+', text)]
+    if len(numbers) >= 2:
+        num1, num2 = numbers[0], numbers[1]
+        
+        if "大" in text or "高" in text:
+            target = max(num1, num2)
+        elif "小" in text or "低" in text:
+            target = min(num1, num2)
+        else:
+            target = None
+
+        if target is not None:
+            if num1 == target:
+                left, right = "上げろ！", "下げろ！"
+            else:
+                left, right = "下げろ！", "上げろ！"
+            
+            # トラップ対応（「逆」「な」がある場合は上下を入れ替える）
+            if "な" in text or "逆" in text:
+                left = "下げろ！" if left == "上げろ！" else "上げろ！"
+                right = "下げろ！" if right == "上げろ！" else "上げろ！"
+            
+            return f"左: {left} / 右: {right}"
+
+    # --- パターン2: 直接指示（例：「左手下げて右手挙げろ」「左上 右下」など） ---
+    is_reverse = "な" in text or "逆" in text or "反対" in text
+
+    # 左手の状態チェック
+    if "左" in text:
+        if "上" in text or "挙" in text:
+            left = "下げろ！" if is_reverse else "上げろ！"
+        elif "下" in text or "降" in text:
+            left = "上げろ！" if is_reverse else "下げろ！"
+
+    # 右手の状態チェック
+    if "右" in text:
+        if "上" in text or "挙" in text:
+            right = "下げろ！" if is_reverse else "上げろ！"
+        elif "下" in text or "降" in text:
+            right = "上げろ！" if is_reverse else "下げろ！"
+
+    # どちらも引っかからなかった場合の簡易検索
+    if left == "そのまま" and right == "そのまま":
+        if "左" in text:
+            left = "反応せよ！"
+        if "右" in text:
+            right = "反応せよ！"
+
+    return f"左: {left} | 右: {right}"
+
+
+def main():
+    # 1. カメラの起動 (0は内蔵カメラ、外付けカメラの場合は1などに変更)
+    cap = cv2.VideoCapture(0)
+    
+    # カメラの解像度設定（ある程度高い方が認識率が良い）
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+    last_text = ""
+    answer_text = "カメラに画面を映してください"
+
+    while cap.isOpened():
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        h, w, _ = frame.shape
+
+        # --- 2. 認識エリア（ROI）の切り出し（超重要・高速化の肝） ---
+        # 富士急の画面に合わせて、文字が出る中央上部だけを緑の枠で囲みます。
+        roi_top = int(h * 0.15)
+        roi_bottom = int(h * 0.55)
+        roi_left = int(w * 0.15)
+        roi_right = int(w * 0.85)
+
+        # 画面上に緑色の認識領域枠を表示（確認用）
+        cv2.rectangle(frame, (roi_left, roi_top), (roi_right, roi_bottom), (0, 255, 0), 2)
+        
+        # 判定用の画像を切り出し
+        roi = frame[roi_top:roi_bottom, roi_left:roi_right]
+
+        # --- 3. 高速OCR実行（前処理付き） ---
+        # 画像を灰色にして、さらに白黒ハッキリさせる（二値化）
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        _, thresh = cv2.threshold(gray, 150, 255, cv2.THRESH_BINARY)
+
+        # Tesseractに処理させる (日本語と英語、単一ブロックとして認識)
+        custom_config = r'--oem 3 --psm 6 -l jpn+eng'
+        raw_text = pytesseract.image_to_string(thresh, config=custom_config)
+
+        # テキストが読み取れ、かつ直前のテキストと違う場合のみ、解答を更新
+        if raw_text.strip() and raw_text != last_text:
+            last_text = raw_text
+            # コアロジックを呼び出して解答を計算
+            answer_text = parse_instruction(raw_text)
+
+        # --- 4. 視覚的に一瞬で判断できるUIを描画 ---
+        # 下部に大きな黒枠を作成
+        cv2.rectangle(frame, (0, h - 120), (w, h), (0, 0, 0), -1)
+
+        # 認識したテキスト（確認用・小さめ）
+        clean_raw = raw_text.replace("\n", " ")[:30]
+        cv2.putText(frame, f"READ: {clean_raw}", (20, h - 85),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
+
+        # **答え（超巨大表示・一瞬で見てわかるように）**
+        # この文字の色は黄色 (0, 255, 255) に設定しています。
+        cv2.putText(frame, answer_text, (20, h - 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 255, 255), 4)
+
+        # 画面表示
+        cv2.imshow("ABSOLUTE SOLVER (Press 'q' to exit)", frame)
+
+        # 'q' キーが押されたら終了
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            break
+
+    # リソースの解放
+    cap.release()
+    cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    main()
